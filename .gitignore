@@ -1,0 +1,39 @@
+# Runtime / user data
+settings.json
+log.txt
+clearlog.txt
+context_sessions/
+configs/auth/
+configs/profiles/
+
+# Project config (local only)
+pyproject.toml
+uv.lock
+.python-version
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+
+# Models (downloaded at runtime)
+/models/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Gemini agent
+.gemini/
+
+# Colab notebook port
+Colab/
+/train-0.0/
+/train-0.0006/
+/output/

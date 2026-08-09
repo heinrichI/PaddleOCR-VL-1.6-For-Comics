@@ -1,0 +1,9 @@
+﻿Настоящий
+c:\Python310\python.exe -c 'import transformers; print(transformers.__version__)'
+4.55.0
+c:\Python310\python.exe -c "import torch; print(torch.version.cuda)"
+12.4
+c:\Python310\python.exe -c "import torch; print(torch.__version__)"
+2.4.0+cu124
+
+pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu126

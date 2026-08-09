@@ -4,7 +4,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import evaluate
+os.environ["TRANSFORMERS_NO_TF"] = "1"
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+
 import numpy as np
 import torch
 from dotenv import load_dotenv
@@ -26,6 +28,10 @@ if not MODEL_PATH:
 if not EVAL_DATA_PATH:
     print("ERROR: EVAL_DATA_PATH environment variable is required")
     sys.exit(1)
+
+# Allow command line override
+if len(sys.argv) > 1:
+    EVAL_DATA_PATH = sys.argv[1]
 
 WRONG_PREDICT_DIR = Path("WrongPredict")
 
@@ -109,12 +115,43 @@ def save_wrong_predictions(predictions, references, image_paths, checkpoint_path
     return wrong_count
 
 
+def compute_cer(predictions, references):
+    """Compute Character Error Rate manually"""
+    total_chars = 0
+    total_errors = 0
+    
+    for pred, ref in zip(predictions, references):
+        pred_clean = "".join(pred.split())
+        ref_clean = "".join(ref.split())
+        
+        total_chars += len(ref_clean)
+        
+        # Levenshtein distance for CER
+        m, n = len(pred_clean), len(ref_clean)
+        dp = [[0] * (n + 1) for _ in range(m + 1)]
+        
+        for i in range(m + 1):
+            dp[i][0] = i
+        for j in range(n + 1):
+            dp[0][j] = j
+        
+        for i in range(1, m + 1):
+            for j in range(1, n + 1):
+                if pred_clean[i-1] == ref_clean[j-1]:
+                    dp[i][j] = dp[i-1][j-1]
+                else:
+                    dp[i][j] = 1 + min(dp[i-1][j], dp[i][j-1], dp[i-1][j-1])
+        
+        total_errors += dp[m][n]
+    
+    cer = total_errors / total_chars if total_chars > 0 else 0.0
+    return cer
+
 def compute_metrics(predictions, references):
-    cer_metric = evaluate.load("cer")
     predictions_clean = ["".join(text.split()) for text in predictions]
     references_clean = ["".join(text.split()) for text in references]
 
-    cer = cer_metric.compute(predictions=predictions_clean, references=references_clean)
+    cer = compute_cer(predictions_clean, references_clean)
     accuracy = (np.array(predictions_clean) == np.array(references_clean)).mean()
 
     return {"cer": cer, "accuracy": accuracy, "num_samples": len(predictions)}
@@ -144,6 +181,19 @@ def main():
     checkpoints = [
         "./output/best_model",
         "./output/checkpoint-86",
+        "./output/checkpoint-400",
+        "./output/checkpoint-600",
+        "./output/checkpoint-800",
+        "./output/checkpoint-1000",
+        "./output/checkpoint-1200",
+        "./output/checkpoint-1400",
+        "./output/checkpoint-1600",
+        "./output/checkpoint-1800",
+        "./output/checkpoint-2000",
+        "./output/checkpoint-2200",
+        "./output/checkpoint-2400",
+        "./output/checkpoint-2600",
+        "./output/checkpoint-2752",
     ]
 
     results_log = []

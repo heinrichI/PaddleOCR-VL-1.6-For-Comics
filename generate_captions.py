@@ -170,7 +170,7 @@ def main():
     parser.add_argument(
         "--image_dir",
         type=str,
-        default="j:/Comic translate/PaddleOCR-VL-For-Manga/data/trainEval2",
+        default="j:/Comic translate/PaddleOCR-VL-For-Manga/data/1",
         help="Directory containing images to caption (default: trainEval)",
     )
     parser.add_argument(

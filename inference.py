@@ -82,8 +82,8 @@ def run_inference(image_path, task="ocr"):
         },
     ).to(model.device)
 
-    outputs = model.generate(**inputs, max_new_tokens=512)
-    result = processor.decode(outputs[0][inputs["input_ids"].shape[-1]:-1])
+    outputs = model.generate(**inputs, max_new_tokens=512, do_sample=False, use_cache=True)
+    result = processor.decode(outputs[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True)
     return result
 
 

@@ -1,36 +1,38 @@
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
+import torch
 from transformers import ProcessorMixin
-
 
 @dataclass
 class CustomDataCollatorForVisionLanguageModeling:
-    """
-    Vision-language data collator with completion-only loss support.
-
-    Masks instruction/prompt tokens so the model only learns from assistant
-    responses. Works with messages format datasets.
-
-    Args:
-        processor: The model processor with tokenizer
-        max_length: Maximum sequence length (image + text tokens)
-        pad_to_multiple_of: Pad to multiple for GPU efficiency (e.g., 8 for A100)
-        return_tensors: Format of returned tensors
-        response_template: String marking start of assistant response
-    """
+    """Build completion-only labels using one validated assistant boundary."""
 
     processor: ProcessorMixin
     max_length: Optional[int] = None
     pad_to_multiple_of: Optional[int] = None
     return_tensors: str = "pt"
     response_template: Union[str, list[int]] = field(default="Assistant:\n")
+    bracket_weight: float = field(default=5.0, metadata={"help": "Weight multiplier for tokens inside bracket constructs"})
+    _response_template_ids: list[int] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._response_template_ids = (
+            self.processor.tokenizer.encode(self.response_template, add_special_tokens=False)
+            if isinstance(self.response_template, str)
+            else list(self.response_template)
+        )
+        if not self._response_template_ids:
+            raise ValueError("assistant response template must tokenize to at least one token")
 
     def __call__(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         images = [example["images"] for example in examples]
         messages = [example["messages"] for example in examples]
+        captions = [
+            example.get("caption", self._caption_from_messages(message))
+            for example, message in zip(examples, messages)
+        ]
         texts = self.processor.apply_chat_template(messages, tokenize=False)
-
         output = self.processor(
             text=texts,
             images=images,
@@ -46,66 +48,87 @@ class CustomDataCollatorForVisionLanguageModeling:
         labels = output["input_ids"].clone()
         labels[output["attention_mask"] == 0] = -100
 
-        response_patterns = [
-            "Assistant:\n",
-            "Assistant: ",
-            "Assistant:",
-            "assistant:\n",
-            "ASSISTANT:\n",
-        ]
-
-        for i in range(len(labels)):
-            found = False
-
-            for pattern in response_patterns:
-                pattern_ids = self.processor.tokenizer.encode(
-                    pattern, add_special_tokens=False
+        for index, caption in enumerate(captions):
+            positions = self._find_subsequence(output["input_ids"][index], self._response_template_ids)
+            if len(positions) != 1:
+                raise ValueError(
+                    "Expected exactly one assistant boundary for sample "
+                    f"{index}, found {len(positions)}. Template={self.response_template!r}; "
+                    f"rendered={texts[index]!r}"
                 )
-                positions = self._find_subsequence(output["input_ids"][i], pattern_ids)
+            labels[index, : positions[0] + len(self._response_template_ids)] = -100
 
-                if positions:
-                    response_start = positions[0] + len(pattern_ids)
-                    labels[i, :response_start] = -100
-                    found = True
+            supervised = self.processor.tokenizer.decode(
+                labels[index][labels[index] != -100].tolist(), skip_special_tokens=True
+            )
+            if caption and caption not in supervised:
+                raise ValueError(
+                    f"Assistant caption was not fully supervised for sample {index}. "
+                    f"caption={caption!r}; decoded_labels={supervised!r}; rendered={texts[index]!r}"
+                )
+
+        # Build per-token loss weights: default 1.0 for supervised tokens, 0 for masked tokens.
+        loss_weights = torch.ones_like(labels, dtype=torch.float32)
+        loss_weights[labels == -100] = 0.0
+
+        # Increase weight for tokens that belong to bracket constructs.
+        for index in range(labels.size(0)):
+            supervised_mask = labels[index] != -100
+            token_ids = labels[index][supervised_mask].tolist()
+            if not token_ids:
+                continue
+            # Decode each supervised token to text, then join to find bracket char spans.
+            token_texts = [
+                self.processor.tokenizer.decode([tid], skip_special_tokens=True) for tid in token_ids
+            ]
+            joined = "".join(token_texts)
+
+            # find bracket spans like [ ... ]
+            start = 0
+            spans = []
+            while True:
+                l = joined.find("[", start)
+                if l == -1:
                     break
+                r = joined.find("]", l + 1)
+                if r == -1:
+                    break
+                spans.append((l, r + 1))
+                start = r + 1
 
-            if not found:
-                assistant_ids = self.processor.tokenizer.encode(
-                    "Assistant", add_special_tokens=False
-                )
-                positions = self._find_subsequence(output["input_ids"][i], assistant_ids)
+            if not spans:
+                continue
 
-                if positions:
-                    pos_after_assistant = positions[0] + len(assistant_ids)
-                    response_start = pos_after_assistant
+            # map char offsets to token indices
+            cum = []
+            acc = 0
+            for t in token_texts:
+                cum.append((acc, acc + len(t)))
+                acc += len(t)
 
-                    for offset in range(min(3, len(output["input_ids"][i]) - pos_after_assistant)):
-                        token_id = output["input_ids"][i, pos_after_assistant + offset].item()
-                        token_str = self.processor.tokenizer.decode([token_id])
-
-                        if ":" in token_str:
-                            response_start = pos_after_assistant + offset + 1
-                            if response_start < len(output["input_ids"][i]):
-                                next_token = self.processor.tokenizer.decode(
-                                    [output["input_ids"][i, response_start].item()]
-                                )
-                                if next_token in [" ", "\n", ""] or not next_token.strip():
-                                    response_start += 1
-                            break
-
-                    labels[i, :response_start] = -100
-                else:
-                    labels[i, :] = -100
+            supervised_positions = torch.where(supervised_mask)[0].tolist()
+            for (c0, c1) in spans:
+                for tok_idx, (a, b) in enumerate(cum):
+                    if not (b <= c0 or a >= c1):
+                        orig_pos = supervised_positions[tok_idx]
+                        loss_weights[index, orig_pos] = float(self.bracket_weight)
 
         output["labels"] = labels
+        output["loss_weights"] = loss_weights
         return output
 
-    def _find_subsequence(self, tensor, subsequence: list[int]) -> list[int]:
-        positions = []
-        subseq_len = len(subsequence)
+    @staticmethod
+    def _caption_from_messages(messages: list[dict[str, Any]]) -> str:
+        for message in reversed(messages):
+            if message.get("role") == "assistant":
+                return "".join(item.get("text", "") for item in message.get("content", []))
+        raise ValueError("example has no assistant message/caption")
 
-        for i in range(len(tensor) - subseq_len + 1):
-            if all(tensor[i + j] == subsequence[j] for j in range(subseq_len)):
-                positions.append(i)
-
-        return positions
+    @staticmethod
+    def _find_subsequence(tensor, subsequence: list[int]) -> list[int]:
+        values, size = tensor.tolist(), len(subsequence)
+        return [
+            index
+            for index in range(len(values) - size + 1)
+            if values[index : index + size] == subsequence
+        ]

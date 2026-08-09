@@ -59,13 +59,53 @@ data/
 
 ### Training
 
+Keep `TRAIN_DATA_PATH` and `EVAL_DATA_PATH` disjoint. The evaluation split is a
+frozen, non-augmented held-out set: never fix bracket coverage by copying its
+images into training. Expand the bracket-bearing held-out set separately before
+claiming generalization; the existing four images are only a smoke test.
+
+The training script prints a bracket corpus audit before it loads the model. It
+fails if labels have malformed brackets, or if evaluation has brackets but the
+training corpus has none. Check that report before starting a costly run.
+
+Clean runs do **not** resume checkpoints found in the output directory:
+
 ```bash
 python sft_paddleocr_vl.py \
-    --output_dir ./output \
-    --num_train_epochs 2 \
+    --output_dir ./output_clean \
+    --num_train_epochs 16 \
     --logging_steps 1 \
     --report_to none
 ```
+
+Resume only when explicitly requested:
+
+```bash
+python sft_paddleocr_vl.py --output_dir ./output_clean \
+    --resume_from_checkpoint ./output_clean/checkpoint-200 --report_to none
+```
+
+Validation uses greedy `model.generate()` (`do_sample=False`) rather than only
+teacher-forced loss. When the held-out set contains brackets, the best checkpoint
+is selected with `eval_bracket_exact_accuracy`; otherwise it falls back to lowest
+`eval_cer`. Logs also include `eval_bracket_character_cer` and
+`eval_bracket_samples`.
+
+### Bracket Evaluation
+
+Run the same deterministic decoding path before training for a baseline and for
+each saved checkpoint afterward. Both a text report and JSON summary are written.
+
+```bash
+python eval_brackets.py "%EVAL_DATA_PATH%" --model-path "<checkpoint-or-base-model>" \
+    --max-new-tokens 512 --output-dir eval_results --fail-under 1.0
+python eval_cer_wer.py "%EVAL_DATA_PATH%" --model-path "<checkpoint-or-base-model>"
+```
+
+Acceptance requires no malformed labels or all-masked batch labels, held-out
+bracket metrics for checkpoint selection, 100% exact bracket accuracy on the
+four-image smoke split **and** the same threshold on an expanded held-out set,
+without a full-OCR CER regression from the baseline.
 
 ### Inference
 
@@ -94,7 +134,8 @@ python image_caption_dataset.py <input_dir> --num_samples 5
 ├── inference.py                  # Single image inference
 ├── custom_collator.py            # Data collator with completion-only loss
 ├── generative_trainer.py         # Custom Trainer with generation-based eval
-├── metrics.py                    # CER/accuracy metrics
+├── bracket_metrics.py             # Shared bracket/CER metrics and corpus audit
+├── tests/                         # Unit tests for metrics and loss masks
 ├── image_caption_dataset.py      # Image+caption dataset class
 ├── requirements.txt
 ├── .env.example
@@ -150,7 +191,9 @@ Based on comparison with the previous PaddleOCR-VL fine-tuned model (Archie-0.00
 
 4. **Match Train/Eval Prompts**: Use the same prompt for both training and evaluation (e.g., both `"OCR:"` or both `"OCR with formatting:"`). A mismatch hurts eval scores.
 
-5. **Save Best Model by CER**: Configure `load_best_model_at_end=True` with `metric_for_best_model="eval_cer"` to select the best checkpoint, not the last one.
+5. **Select by held-out generation**: use `eval_bracket_exact_accuracy` for a
+   bracket-bearing validation split (otherwise use `eval_cer`), never only the
+   teacher-forced loss.
 
 ### Suggested Training Config
 
@@ -162,8 +205,8 @@ gradient_accumulation_steps = 2
 warmup_ratio = 0.1
 eval_steps = 72  # evaluate each epoch
 load_best_model_at_end = True
-metric_for_best_model = "eval_cer"
-greater_is_better = False
+metric_for_best_model = "eval_bracket_exact_accuracy"
+greater_is_better = True
 ```
 
 ## Known Issues

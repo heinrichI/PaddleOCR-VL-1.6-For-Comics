@@ -19,11 +19,10 @@ os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 from dataclasses import dataclass, field
 from typing import Optional
 
-import numpy as np
 import torch
+from torch.utils.data import ConcatDataset
 from dotenv import load_dotenv
 from transformers import (
-    Trainer,
     AutoModelForCausalLM,
     AutoProcessor,
     HfArgumentParser,
@@ -34,6 +33,7 @@ from transformers import (
 from custom_collator import CustomDataCollatorForVisionLanguageModeling
 from generative_trainer import GenerativeEvalTrainer
 from image_caption_dataset import ImageCaptionDataset
+from bracket_metrics import audit_caption_directory, as_dict
 
 load_dotenv()
 
@@ -104,9 +104,10 @@ def train():
     training_args.label_smoothing_factor = 0.0
     training_args.gradient_checkpointing = True
     training_args.bf16 = True
-    # training_args.eval_strategy = IntervalStrategy.NO
-    training_args.eval_strategy = IntervalStrategy.STEPS
-    training_args.eval_steps = 200
+    # training_args.eval_strategy = IntervalStrategy.STEPS
+    training_args.eval_strategy = IntervalStrategy.NO
+    training_args.eval_steps = training_args.save_steps
+    training_args.load_best_model_at_end = True
 
     # Load model and processor
     print(f"Loading model from {model_args.model_path}...")
@@ -127,14 +128,43 @@ def train():
     )
 
     # Load datasets
+    train_stats = audit_caption_directory(TRAIN_DATA_PATH)
+    eval_stats = audit_caption_directory(EVAL_DATA_PATH)
+    print(f"\nTrain bracket preflight: {as_dict(train_stats)}")
+    print(f"Eval bracket preflight: {as_dict(eval_stats)}")
+    if train_stats.malformed_captions or eval_stats.malformed_captions:
+        raise ValueError("Malformed bracket captions found; correct labels before bracket-focused training.")
+    if eval_stats.samples_with_brackets:
+        training_args.metric_for_best_model = "eval_bracket_exact_accuracy"
+        training_args.greater_is_better = True
+    else:
+        print("Eval split has no bracket samples; falling back to lowest CER for best checkpoint selection.")
+        training_args.metric_for_best_model = "eval_cer"
+        training_args.greater_is_better = False
+
     print(f"\nLoading training dataset from {TRAIN_DATA_PATH}...")
     train_dataset = ImageCaptionDataset(
         TRAIN_DATA_PATH, augment=True, promt="OCR:"
     )
     print(f"Training dataset size: {len(train_dataset)}")
 
+    # Load bracket-specific dataset with repetition to balance training
+    # BRACKETS_PATH = r"j:\Comic translate\PaddleOCR-VL-For-Manga\data\BracketsSynth"
+    # brackets_dataset = ImageCaptionDataset(BRACKETS_PATH, augment=True, promt="OCR:")
+    # print(f"Brackets dataset size: {len(brackets_dataset)}")
+
+    # Repeat brackets dataset ~23x to match main dataset size (347 ÷ 15 ≈ 23.1)
+    # BRACKET_REPEAT = 1
+    # brackets_repeated = ConcatDataset([brackets_dataset] * BRACKET_REPEAT)
+    # print(f"Brackets repeated ({BRACKET_REPEAT}x): {len(brackets_repeated)}")
+
+    # Combine main train + repeated brackets
+    # combined_train = ConcatDataset([train_dataset, brackets_repeated])
+    # print(f"Combined training dataset size: {len(combined_train)}")
+
+
     print(f"\nLoading eval dataset from {EVAL_DATA_PATH}...")
-    eval_dataset = ImageCaptionDataset(EVAL_DATA_PATH)
+    eval_dataset = ImageCaptionDataset(EVAL_DATA_PATH, augment=False, limit_size=data_args.eval_limit_size, promt="OCR:")
     print(f"Evaluation dataset size: {len(eval_dataset)}")
 
     # Data collator
@@ -149,6 +179,7 @@ def train():
     trainer = GenerativeEvalTrainer(
         model=model,
         args=training_args,
+        # train_dataset=combined_train,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         data_collator=my_collator,
@@ -180,14 +211,14 @@ def train():
     trainer.train(resume_from_checkpoint=checkpoint)
 
     # Save
-    best_model_path = os.path.join(OUTPUT_DIR, "best_model")
+    best_model_path = os.path.join(training_args.output_dir, "best_model")
     trainer.save_model(best_model_path)
     processor.save_pretrained(best_model_path)
     print(f"Best model saved to: {best_model_path}")
 
-    trainer.save_model(OUTPUT_DIR)
-    processor.save_pretrained(OUTPUT_DIR)
-    print(f"Final model saved to: {OUTPUT_DIR}")
+    trainer.save_model(training_args.output_dir)
+    processor.save_pretrained(training_args.output_dir)
+    print(f"Final model saved to: {training_args.output_dir}")
     print("Training complete!")
 
 
